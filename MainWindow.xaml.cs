@@ -9,13 +9,16 @@ namespace BingWallpaperWPF;
 
 public partial class MainWindow : Window
 {
+    private readonly IDataService _dataService;
+
     public MainViewModel ViewModel { get; }
 
-    public MainWindow()
+    public MainWindow(MainViewModel viewModel, IDataService dataService)
     {
         InitializeComponent();
 
-        ViewModel = new MainViewModel(new DialogService());
+        _dataService = dataService;
+        ViewModel = viewModel;
         ViewModel.RequestOpenHistory += OnRequestOpenHistory;
         ViewModel.RequestClose += OnRequestClose;
 
@@ -24,13 +27,8 @@ public partial class MainWindow : Window
 
     private void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        DataService.EnsureDirectories();
+        _dataService.EnsureDirectories();
         ViewModel.LoadTodayWallpaperIfExists();
-    }
-
-    private void HistoryButton_Click(object sender, RoutedEventArgs e)
-    {
-        OpenHistoryWindow();
     }
 
     private void OnRequestOpenHistory(object? sender, EventArgs e)
@@ -45,15 +43,14 @@ public partial class MainWindow : Window
 
     private void OpenHistoryWindow()
     {
-        var historyVm = new HistoryViewModel(new DialogService());
-        var historyWindow = new HistoryWindow(historyVm)
+        var historyWindow = new HistoryWindow(ViewModel.CreateHistoryViewModel())
         {
             Owner = this
         };
         historyWindow.ShowDialog();
 
-        // Refresh main preview metadata if needed
-        ViewModel.LoadWallpapersIfNeeded();
+        // 历史窗口中可能删除了当前预览的壁纸
+        ViewModel.ValidateCurrentImage();
     }
 
     private void Window_Closing(object sender, CancelEventArgs e)

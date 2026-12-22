@@ -1,6 +1,5 @@
 using System;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 using BingWallpaperWPF.Services;
@@ -10,12 +9,6 @@ namespace BingWallpaperWPF;
 
 public partial class App : System.Windows.Application
 {
-    [DllImport("user32.dll")]
-    private static extern bool SetProcessDPIAware();
-
-    [DllImport("shcore.dll")]
-    private static extern int SetProcessDpiAwareness(int awareness);
-
     private const string MutexName = "BingWallpaperGUI_SingleInstance";
     private static Mutex? _singleInstanceMutex;
 
@@ -34,34 +27,20 @@ public partial class App : System.Windows.Application
             return;
         }
 
-        // DPI awareness
-        try
-        {
-            SetProcessDpiAwareness(1);
-        }
-        catch
-        {
-            try
-            {
-                SetProcessDPIAware();
-            }
-            catch
-            {
-                // ignore
-            }
-        }
+        Logger.CleanupOldLogs();
 
+        var services = AppServices.CreateDefault();
         IsAutoStartMode = e.Args.Contains("--auto-start", StringComparer.OrdinalIgnoreCase);
 
         if (IsAutoStartMode)
         {
-            var viewModel = new MainViewModel(new DialogService());
+            var viewModel = new MainViewModel(services);
             viewModel.RequestClose += (s, _) => Dispatcher.Invoke(Shutdown);
             _ = viewModel.RunAutoStartAsync();
         }
         else
         {
-            var mainWindow = new MainWindow();
+            var mainWindow = new MainWindow(new MainViewModel(services), services.DataService);
             mainWindow.Show();
         }
     }

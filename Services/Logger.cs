@@ -5,6 +5,8 @@ namespace BingWallpaperWPF.Services;
 
 public static class Logger
 {
+    private const int LOG_RETENTION_DAYS = 14;
+
     private static readonly string LogDirectory;
     private static readonly string LogFilePath;
     private static readonly object Lock = new();
@@ -46,6 +48,23 @@ public static class Logger
 
     public static void Warning(string message)
         => Write("WARN", message);
+
+    public static void CleanupOldLogs()
+    {
+        try
+        {
+            var cutoff = DateTime.Now.AddDays(-LOG_RETENTION_DAYS);
+            foreach (var file in new DirectoryInfo(LogDirectory).EnumerateFiles("app_*.log"))
+            {
+                if (file.LastWriteTime < cutoff)
+                    file.Delete();
+            }
+        }
+        catch (Exception ex)
+        {
+            Warning($"清理旧日志失败: {ex.Message}");
+        }
+    }
 
     private static void Write(string level, string message)
     {

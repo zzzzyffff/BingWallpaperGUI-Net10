@@ -14,23 +14,48 @@ using BingWallpaperWPF.Models;
 
 namespace BingWallpaperWPF.Services;
 
-public static class BingApiService
+public class BingApiService : IBingApiService
 {
     private const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36";
     private const string BingApi = "https://www.bing.com/HPImageArchive.aspx?format=js&idx={0}&n={1}&mkt={2}";
     private const string BingBase = "https://bing.com";
     private const int UhdArea = 3840 * 2160;
+    private const int MaxRetryDelaySeconds = 10;
 
-    private static readonly SocketsHttpHandler HttpHandler = new()
+    private static readonly Lazy<HttpClient> SharedHttpClient = new(() => CreateHttpClient(new SocketsHttpHandler
     {
         AutomaticDecompression = DecompressionMethods.All,
         PooledConnectionLifetime = TimeSpan.FromMinutes(5)
-    };
+    }));
 
-    private static readonly HttpClient HttpClient = new(HttpHandler)
+    private readonly HttpClient _httpClient;
+    private readonly Func<int, TimeSpan> _retryDelay;
+
+    public BingApiService()
+        : this(SharedHttpClient.Value, DefaultRetryDelay)
     {
-        Timeout = TimeSpan.FromSeconds(30)
-    };
+    }
+
+    public BingApiService(HttpMessageHandler handler, Func<int, TimeSpan>? retryDelay = null)
+        : this(CreateHttpClient(handler), retryDelay ?? DefaultRetryDelay)
+    {
+    }
+
+    private BingApiService(HttpClient httpClient, Func<int, TimeSpan> retryDelay)
+    {
+        _httpClient = httpClient;
+        _retryDelay = retryDelay;
+    }
+
+    private static HttpClient CreateHttpClient(HttpMessageHandler handler)
+    {
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+        client.DefaultRequestHeaders.Add("User-Agent", UserAgent);
+        return client;
+    }
+
+    private static TimeSpan DefaultRetryDelay(int attempt)
+        => TimeSpan.FromSeconds(Math.Min(attempt * 2, MaxRetryDelaySeconds));
 
     public static readonly IReadOnlyList<string> ValidResolutions = new[]
     {
@@ -44,12 +69,7 @@ public static class BingApiService
         "fr-FR", "ko-KR", "ru-RU", "it-IT", "es-ES",
     };
 
-    static BingApiService()
-    {
-        HttpClient.DefaultRequestHeaders.Add("User-Agent", UserAgent);
-    }
-
-    public static async Task<List<WallpaperInfo>> FetchWallpapersAsync(
+    public async Task<List<WallpaperInfo>> FetchWallpapersAsync(
         string locale = "zh-CN", int n = 8, int idx = 0, int retries = 3, CancellationToken ct = default)
     {
         Exception? lastErr = null;
@@ -58,7 +78,7 @@ public static class BingApiService
             try
             {
                 string url = string.Format(BingApi, idx, n, locale);
-                using var response = await HttpClient.GetAsync(url, ct);
+                using var response = await _httpClient.GetAsync(url, ct);
                 response.EnsureSuccessStatusCode();
                 var json = await response.Content.ReadAsStringAsync(ct);
                 var data = JsonSerializer.Deserialize<BingApiResponse>(json);
@@ -74,7 +94,7 @@ public static class BingApiService
                 Logger.Error($"获取壁纸信息失败 (第{attempt}次尝试): {ex.Message}", ex);
                 if (attempt < retries)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(attempt * 2), ct);
+                    await Task.Delay(_retryDelay(attempt), ct);
                 }
             }
         }
@@ -90,7 +110,7 @@ public static class BingApiService
         return baseUrl.Replace("_1920x1080", $"_{resolution}", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static async Task DownloadImageAsync(string url, string destPath, int retries = 3, CancellationToken ct = default)
+    public async Task DownloadImageAsync(string url, string destPath, int retries = 3, CancellationToken ct = default)
     {
         Exception? lastErr = null;
         Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
@@ -102,7 +122,7 @@ public static class BingApiService
             {
                 try
                 {
-                    using var response = await HttpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                    using var response = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
                     response.EnsureSuccessStatusCode();
                     await using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
                     {
@@ -121,7 +141,7 @@ public static class BingApiService
                     Logger.Error($"下载图片失败 (第{attempt}次尝试): {ex.Message}", ex);
                     if (attempt < retries)
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(attempt * 2), ct);
+                        await Task.Delay(_retryDelay(attempt), ct);
                     }
                 }
             }
@@ -154,9 +174,16 @@ public static class BingApiService
         return string.IsNullOrEmpty(safe) ? "BingWallpaper" : safe;
     }
 
-    public static string GetDefaultResolution()
+    public string GetDefaultResolution()
     {
         var (width, height) = GetPrimaryScreenPhysicalResolution();
+        return MatchResolution(width, height);
+    }
+
+    public static string MatchResolution(int width, int height)
+    {
+        if (width <= 0 || height <= 0)
+            return "1920x1080";
 
         int screenArea = width * height;
         double screenRatio = (double)width / height;

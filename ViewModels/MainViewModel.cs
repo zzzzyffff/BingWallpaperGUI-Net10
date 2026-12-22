@@ -1,8 +1,6 @@
 using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
@@ -16,7 +14,10 @@ namespace BingWallpaperWPF.ViewModels;
 public partial class MainViewModel : ObservableObject
 {
     private const int PreviewDecodePixelWidth = 1600;
+    private const int AUTO_START_RETRIES = 10;
+    private static readonly TimeSpan AutoStartTimeout = TimeSpan.FromMinutes(3);
 
+    private readonly AppServices _services;
     private readonly IDialogService _dialogService;
     private CancellationTokenSource? _runningCts;
     private string? _currentImagePath;
@@ -24,6 +25,7 @@ public partial class MainViewModel : ObservableObject
     private string? _currentLocale;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsIdle))]
     [NotifyCanExecuteChangedFor(nameof(FetchCommand))]
     [NotifyCanExecuteChangedFor(nameof(SetWallpaperCommand))]
     [NotifyCanExecuteChangedFor(nameof(SaveCommand))]
@@ -55,12 +57,17 @@ public partial class MainViewModel : ObservableObject
     public ObservableCollection<string> Resolutions { get; } = new(BingApiService.ValidResolutions);
     public ObservableCollection<string> Locales { get; } = new(BingApiService.ValidLocales);
 
-    public MainViewModel(IDialogService dialogService)
+    public bool IsIdle => !IsBusy;
+
+    public MainViewModel(AppServices services)
     {
-        _dialogService = dialogService;
-        SelectedResolution = BingApiService.GetDefaultResolution();
+        _services = services;
+        _dialogService = services.DialogService;
+        SelectedResolution = services.BingApiService.GetDefaultResolution();
         SelectedLocale = "zh-CN";
-        IsAutoStartEnabled = AutoStartService.IsAutoStartEnabled();
+        IsAutoStartEnabled = services.AutoStartService.IsAutoStartEnabled();
+        if (IsAutoStartEnabled)
+            services.AutoStartService.RepairAutoStartPath();
 
         Logger.Info($"初始化主窗口：默认分辨率={SelectedResolution}, 地区={SelectedLocale}");
     }
@@ -84,8 +91,7 @@ public partial class MainViewModel : ObservableObject
         if (string.IsNullOrEmpty(_currentImagePath))
             return;
 
-        var selectedRes = SelectedResolution;
-        if (_currentResolution != selectedRes || _currentLocale != SelectedLocale)
+        if (_currentResolution != SelectedResolution || _currentLocale != SelectedLocale)
         {
             await RunFetchAsync(setAfter: true);
             return;
@@ -131,7 +137,7 @@ public partial class MainViewModel : ObservableObject
         bool newValue = !oldValue;
         try
         {
-            AutoStartService.SetAutoStart(newValue);
+            _services.AutoStartService.SetAutoStart(newValue);
             IsAutoStartEnabled = newValue;
             StatusText = $"开机自动启动: {(newValue ? "已开启" : "已关闭")}";
         }
@@ -142,15 +148,19 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    public HistoryViewModel CreateHistoryViewModel()
+        => new(_services, SelectedResolution, SelectedLocale);
+
     public async Task RunAutoStartAsync()
     {
         Logger.Info($"自动启动模式开始：分辨率={SelectedResolution}, 地区={SelectedLocale}");
-        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        using var cts = new CancellationTokenSource(AutoStartTimeout);
 
         try
         {
             StatusText = "自动模式：获取壁纸中...";
-            await DoFetchAsync(setAfter: true, cts.Token);
+            // 开机时网络可能尚未就绪，使用更多次重试等待网络恢复
+            await DoFetchAsync(setAfter: true, cts.Token, AUTO_START_RETRIES);
             StatusText = "壁纸已更新，程序退出";
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
@@ -204,55 +214,44 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private async Task DoFetchAsync(bool setAfter, CancellationToken ct)
+    private async Task DoFetchAsync(bool setAfter, CancellationToken ct, int retries = 3)
     {
         var locale = SelectedLocale ?? "zh-CN";
         var resolution = SelectedResolution ?? "1920x1080";
 
         StatusText = "正在从 Bing 获取壁纸...";
-        var images = await BingApiService.FetchWallpapersAsync(locale: locale, n: 1, ct: ct);
+        var images = await _services.BingApiService.FetchWallpapersAsync(
+            locale: locale, n: 1, retries: retries, ct: ct);
 
         if (images.Count == 0)
             throw new InvalidOperationException("Bing 没有返回壁纸数据");
 
         var wp = images[0];
-        string safeTitle = BingApiService.SanitizeFileName(wp.Title);
-        string dateStr = !string.IsNullOrEmpty(wp.StartDate)
-            ? wp.StartDate
-            : DateTime.Now.ToString("yyyyMMdd");
-        string fileName = $"{dateStr}_{safeTitle}_{resolution}_{locale}.jpg";
-        string destPath = Path.Combine(DataService.DataDirectory, fileName);
+        string destPath = _services.DownloadService.GetFilePath(wp, resolution, locale);
+        string fileName = Path.GetFileName(destPath);
         bool reuseExisting = File.Exists(destPath);
 
+        StatusText = reuseExisting
+            ? $"壁纸已存在，直接复用: {fileName}"
+            : $"下载中: {resolution} ...";
         if (reuseExisting)
-        {
-            StatusText = $"壁纸已存在，直接复用: {fileName}";
             Logger.Info($"复用已下载壁纸: {destPath}");
-        }
-        else
-        {
-            string baseUrl = BingApiService.BuildAbsoluteUrl(wp.Url);
-            string imgUrl = BingApiService.BuildImageUrl(baseUrl, resolution);
-            StatusText = $"下载中: {resolution} ...";
-            await BingApiService.DownloadImageAsync(imgUrl, destPath, ct: ct);
-        }
 
-        DataService.SaveMetadata(wp, destPath);
-        ct.ThrowIfCancellationRequested();
+        await _services.DownloadService.DownloadAsync(wp, resolution, locale, ct, retries);
 
         _currentImagePath = destPath;
         _currentResolution = resolution;
         _currentLocale = locale;
 
         LoadPreview(destPath);
-        UpdateInfo(wp);
+        InfoText = FormatInfo(wp.StartDate, wp.Title, wp.Copyright);
         HasDownloadedImage = true;
 
         StatusText = reuseExisting ? $"已加载已有壁纸: {fileName}" : $"壁纸已下载: {fileName}";
 
         if (setAfter)
         {
-            if (!WallpaperService.SetDesktopWallpaper(destPath))
+            if (!_services.WallpaperService.SetDesktopWallpaper(destPath))
                 throw new InvalidOperationException("无法设置桌面壁纸");
             StatusText = "壁纸已更新";
         }
@@ -279,13 +278,13 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private void UpdateInfo(WallpaperInfo wp)
+    private static string FormatInfo(string? date, string? title, string? copyright)
     {
-        string dateStr = wp.StartDate ?? string.Empty;
+        string dateStr = date ?? string.Empty;
         if (dateStr.Length == 8)
             dateStr = $"{dateStr[..4]}-{dateStr[4..6]}-{dateStr[6..]}";
 
-        InfoText = $"{dateStr}  |  {wp.Title}  |  {wp.Copyright}";
+        return $"{dateStr}  |  {title}  |  {copyright}";
     }
 
     private void ApplyWallpaper()
@@ -293,7 +292,7 @@ public partial class MainViewModel : ObservableObject
         if (string.IsNullOrEmpty(_currentImagePath))
             return;
 
-        if (WallpaperService.SetDesktopWallpaper(_currentImagePath))
+        if (_services.WallpaperService.SetDesktopWallpaper(_currentImagePath))
         {
             StatusText = "桌面壁纸已更新！";
             _dialogService.ShowInfo("壁纸已设置为桌面背景");
@@ -304,12 +303,7 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private void CancelRunningTasks()
-    {
-        _runningCts?.Cancel();
-    }
-
-    public void LoadWallpapersIfNeeded()
+    public void ValidateCurrentImage()
     {
         if (!string.IsNullOrEmpty(_currentImagePath) && !File.Exists(_currentImagePath))
         {
@@ -325,7 +319,7 @@ public partial class MainViewModel : ObservableObject
 
     public void LoadTodayWallpaperIfExists()
     {
-        var todayWp = DataService.GetTodayWallpaper();
+        var todayWp = _services.DataService.GetTodayWallpaper();
         if (todayWp == null)
             return;
 
@@ -334,13 +328,9 @@ public partial class MainViewModel : ObservableObject
         _currentLocale = string.IsNullOrEmpty(todayWp.Locale) ? null : todayWp.Locale;
         LoadPreview(_currentImagePath);
 
-        string dateStr = todayWp.Date;
-        if (dateStr.Length == 8)
-            dateStr = $"{dateStr[..4]}-{dateStr[4..6]}-{dateStr[6..]}";
-
         InfoText = string.IsNullOrEmpty(todayWp.Title)
             ? todayWp.File.Name
-            : $"{dateStr}  |  {todayWp.Title}  |  {todayWp.Copyright}";
+            : FormatInfo(todayWp.Date, todayWp.Title, todayWp.Copyright);
 
         HasDownloadedImage = true;
         StatusText = $"已加载今日壁纸: {todayWp.File.Name}";
@@ -348,6 +338,6 @@ public partial class MainViewModel : ObservableObject
 
     public void Cleanup()
     {
-        CancelRunningTasks();
+        _runningCts?.Cancel();
     }
 }

@@ -68,10 +68,12 @@
                     <TextBlock Grid.Row="0" Text="Bing 壁纸" FontSize="22" FontWeight="Bold" Margin="0,0,0,18"/>
 
                     <Label Grid.Row="1" Content="分辨率" Margin="0,8,0,2"/>
-                    <ComboBox Grid.Row="2" ItemsSource="{Binding Resolutions}" SelectedItem="{Binding SelectedResolution}"/>
+                    <ComboBox Grid.Row="2" ItemsSource="{Binding Resolutions}" SelectedItem="{Binding SelectedResolution}"
+                              IsEnabled="{Binding IsIdle}"/>
 
                     <Label Grid.Row="3" Content="地区" Margin="0,12,0,2"/>
-                    <ComboBox Grid.Row="4" ItemsSource="{Binding Locales}" SelectedItem="{Binding SelectedLocale}"/>
+                    <ComboBox Grid.Row="4" ItemsSource="{Binding Locales}" SelectedItem="{Binding SelectedLocale}"
+                              IsEnabled="{Binding IsIdle}"/>
 
                     <StackPanel Grid.Row="5" Margin="0,24,0,0">
                         <Button Content="获取今日壁纸" Style="{StaticResource AccentButtonStyle}"
@@ -90,7 +92,7 @@
                     <TextBlock Grid.Row="7" Text="自动启动后，每次开机会自动下载&#10;并设置当日 Bing 壁纸，无后台驻留。"
                                Foreground="#888888" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,0"/>
 
-                    <Button Grid.Row="8" Content="查看历史壁纸 ▶" Click="HistoryButton_Click"
+                    <Button Grid.Row="8" Content="在线历史 / 已下载 ▶" Command="{Binding OpenHistoryCommand}"
                             Background="Transparent" Foreground="#0078d4"
                             HorizontalAlignment="Left" VerticalAlignment="Bottom"
                             Margin="0,20,0,0" Padding="0,5"/>

@@ -4,7 +4,7 @@
 
 **BingWallpaperGUI-Net10** 是原 Python/tkinter 版本 Bing 壁纸工具的重构版，基于 **.NET 10 + WPF** 实现。
 
-- **核心功能**：获取 Bing 每日壁纸、预览、一键设为桌面背景、保存到本地、查看历史记录
+- **核心功能**：获取 Bing 每日壁纸、浏览并下载最近 8 天在线历史、预览、一键设为桌面背景、保存到本地、管理本地记录
 - **特点**：无后台驻留、支持开机自动更换壁纸、支持多地区和多分辨率选择
 - **目标平台**：Windows 10/11
 - **界面风格**：深色主题（`#1e1e1e`），使用 `Microsoft YaHei UI` 字体
@@ -16,7 +16,7 @@
 BingWallpaperGUI-Net10/
 ├── BingWallpaperWPF.csproj         # 项目文件
 ├── app.manifest                    # DPI 感知、长路径等 Windows 清单
-├── App.xaml / App.xaml.cs          # 应用入口、DPI 感知、自动启动检测、单实例
+├── App.xaml / App.xaml.cs          # 应用入口、服务组装、自动启动检测、单实例
 ├── MainWindow.xaml / MainWindow.xaml.cs   # 主窗口（View）
 ├── Models/                         # 数据模型
 │   ├── WallpaperInfo.cs            # Bing API 壁纸元数据
@@ -24,15 +24,17 @@ BingWallpaperGUI-Net10/
 │   └── BingApiResponse.cs          # Bing API 响应包装
 ├── ViewModels/                     # MVVM 视图模型
 │   ├── MainViewModel.cs            # 主窗口 ViewModel
-│   └── HistoryViewModel.cs         # 历史窗口 ViewModel
-├── Services/                       # 业务逻辑服务
-│   ├── BingApiService.cs           # 调用 Bing API、下载图片、分辨率适配
-│   ├── WallpaperService.cs         # 通过 Win32 API 设置桌面壁纸
-│   ├── AutoStartService.cs         # 注册表开机启动管理
-│   ├── DataService.cs              # 本地壁纸与元数据管理
-│   ├── Logger.cs                   # 文件日志（%LOCALAPPDATA%\BingWallpaperGUI\logs）
-│   ├── IDialogService.cs           # 对话框服务接口
-│   └── DialogService.cs            # 对话框服务实现（MessageBox、文件对话框）
+│   ├── HistoryViewModel.cs         # 在线历史与本地记录窗口 ViewModel
+│   └── OnlineWallpaperItem.cs      # 在线壁纸列表项及下载状态
+├── Services/                       # 业务逻辑服务（接口 I*.cs + 实现）
+│   ├── AppServices.cs              # 服务容器，CreateDefault() 组装默认实现
+│   ├── IBingApiService.cs / BingApiService.cs               # 调用 Bing API、下载图片、分辨率适配
+│   ├── IWallpaperDownloadService.cs / WallpaperDownloadService.cs # 文件命名、复用、下载与元数据保存
+│   ├── IWallpaperService.cs / WallpaperService.cs           # 设置桌面壁纸、打开文件
+│   ├── IAutoStartService.cs / AutoStartService.cs           # 注册表开机启动管理与路径修复
+│   ├── IDataService.cs / DataService.cs                     # 本地壁纸与元数据管理
+│   ├── IDialogService.cs / DialogService.cs                 # 对话框（MessageBox、文件对话框）
+│   └── Logger.cs                   # 静态文件日志（%LOCALAPPDATA%\BingWallpaperGUI\logs，保留 14 天）
 ├── Views/                          # 子窗口（View）
 │   └── HistoryWindow.xaml / HistoryWindow.xaml.cs   # 历史壁纸窗口
 ├── Converters/                     # 绑定转换器
@@ -43,7 +45,8 @@ BingWallpaperGUI-Net10/
 │   └── InvertedBooleanToVisibilityConverter.cs
 ├── icon.ico                        # 程序图标
 ├── README.md / AGENTS.md           # 项目文档
-└── LICENSE                         # MIT 开源许可证
+├── LICENSE                         # MIT 开源许可证
+└── tests/BingWallpaperWPF.Tests/   # xUnit 单元测试（服务与 ViewModel，使用 TestDoubles.cs 中的假实现）
 ```
 
 ## 3. 开发环境
@@ -73,8 +76,9 @@ dotnet --list-sdks
 
 ### 4.1 应用入口 `App.xaml` / `App.xaml.cs`
 
-- 在 `Application_Startup` 中启用 DPI 感知（`SetProcessDpiAwareness(1)`）
 - 使用 `Mutex("BingWallpaperGUI_SingleInstance")` 实现单实例运行；若已有实例则直接 `Shutdown()`
+- 调用 `Logger.CleanupOldLogs()` 清理 14 天前的日志
+- 通过 `AppServices.CreateDefault()` 组装所有服务（组合根），再注入到 `MainViewModel` / `MainWindow`
 - 检测命令行参数 `--auto-start`
 - 非自动模式：创建并显示 `MainWindow`
 - 自动模式：不创建 `MainWindow`，直接实例化 `MainViewModel` 并调用 `RunAutoStartAsync()`，完成后触发关闭
@@ -89,24 +93,32 @@ dotnet --list-sdks
   - 使用 `[ObservableProperty]` 自动生成通知属性
   - 使用 `[RelayCommand]` 自动生成命令
   - 不直接引用视图类型，通过 `IDialogService` 处理弹窗和对话框
-- **Service**：`Services/` 下的业务逻辑和平台交互（网络、注册表、文件系统等）
+  - 构造函数接收 `AppServices`，只通过其中的接口访问服务，便于单元测试替换
+- **Service**：`Services/` 下的业务逻辑和平台交互（网络、注册表、文件系统等），均为「接口 + 实现类」
+  - 纯函数（`BuildImageUrl`、`BuildAbsoluteUrl`、`SanitizeFileName`、`MatchResolution`）保留为 `BingApiService` 的静态方法
+  - `Logger` 保持静态类
 
 ### 4.3 核心服务 `Services/`
 
 | 服务 | 说明 |
 |------|------|
-| `BingApiService.FetchWallpapersAsync()` | 调用 Bing API 获取壁纸元数据，支持重试 |
+| `AppServices` | 持有全部服务接口实例；`CreateDefault()` 创建生产实现 |
+| `BingApiService.FetchWallpapersAsync()` | 调用 Bing API 获取壁纸元数据，支持重试（间隔 2s、4s… 最长 10s） |
 | `BingApiService.BuildImageUrl()` | 根据分辨率替换 URL 中的尺寸后缀 |
 | `BingApiService.DownloadImageAsync()` | 下载图片到本地，支持重试 |
+| `WallpaperDownloadService.GetFilePath()` | 按日期、标题、分辨率和地区生成统一保存路径 |
+| `WallpaperDownloadService.DownloadAsync()` | 复用已有文件或下载图片，并保存对应元数据 |
 | `BingApiService.GetDefaultResolution()` | 根据主屏幕**物理分辨率**匹配最佳预设（4K 及以上返回 UHD） |
 | `WallpaperService.SetDesktopWallpaper()` | 调用 `SystemParametersInfoW` 设置桌面壁纸 |
 | `AutoStartService.IsAutoStartEnabled()` | 读取注册表判断是否已设置开机启动 |
 | `AutoStartService.SetAutoStart()` | 写入/删除注册表实现开机启动（带 `--auto-start` 参数） |
+| `AutoStartService.RepairAutoStartPath()` | 注册表中的 exe 已不存在（程序被移动）时改写为当前路径；注册的 exe 仍存在则不改动，避免开发版抢占发布版（主窗口启动时调用） |
+| `WallpaperService.OpenFile()` | 使用系统默认程序打开图片 |
 | `DataService.GetLocalWallpapers()` | 扫描本地 `wallpapers` 目录并读取元数据 |
-| `DataService.GetTodayWallpaper()` | 按日期前缀查找今日已下载壁纸 |
+| `DataService.GetTodayWallpaper()` | 先按日期前缀过滤文件名，只读取命中文件的元数据 |
 | `DataService.SaveMetadata()` | 将壁纸标题、版权等信息保存为 JSON |
 | `DataService.DeleteWallpaper()` | 删除图片文件及对应 `.metadata/` 下 JSON |
-| `Logger` | 写入 `%LOCALAPPDATA%\BingWallpaperGUI\logs\app_YYYYMMDD.log` |
+| `Logger` | 写入 `%LOCALAPPDATA%\BingWallpaperGUI\logs\app_YYYYMMDD.log`，`CleanupOldLogs()` 保留最近 14 天 |
 | `IDialogService` / `DialogService` | 抽象 `MessageBox` 与文件对话框，便于 ViewModel 测试和替换 |
 
 ### 4.4 主窗口 `MainWindow.xaml` / `MainWindow.xaml.cs`
@@ -114,23 +126,31 @@ dotnet --list-sdks
 - **左侧**：图片预览区（`Image` 绑定到 `MainViewModel.PreviewImage`，`Stretch="Uniform"` 保持宽高比）
 - **右侧**：控制面板（分辨率、地区选择、操作按钮、开机启动选项）
 - **底部**：状态栏
+- 获取壁纸期间（`IsBusy`）分辨率与地区下拉框通过 `IsIdle` 禁用
 - `MainWindow.xaml.cs` 仅负责：
-  - 创建 `MainViewModel` 并设置 `DataContext`
+  - 接收 `App` 注入的 `MainViewModel` 并设置 `DataContext`
+  - 通过 `ViewModel.CreateHistoryViewModel()` 打开历史窗口，关闭后调用 `ViewModel.ValidateCurrentImage()`
   - 订阅 `RequestOpenHistory` / `RequestClose` 事件
   - 在窗口关闭时调用 `ViewModel.Cleanup()`
 - 业务逻辑全部位于 `MainViewModel`
 - 网络/文件操作在后台 `Task` 中执行，通过自动生成的通知属性更新 UI
 - 窗口加载完成后调用 `ViewModel.LoadTodayWallpaperIfExists()`：如果本地已有当日壁纸，自动加载预览和元数据
 
-### 4.5 历史记录窗口 `Views/HistoryWindow.xaml` / `HistoryWindow.xaml.cs`
+### 4.5 历史壁纸窗口 `Views/HistoryWindow.xaml` / `HistoryWindow.xaml.cs`
 
-- 模态对话框（`ShowDialog`）
-- 使用 `ListBox` + `DataTemplate` 绑定到 `HistoryViewModel.Wallpapers`，每页显示 10 条，支持上一页、下一页和页码导航
-- 每条记录展示缩略图、标题、版权、日期，并解析文件名显示 **分辨率** 与 **地区**
+- 模态对话框（`ShowDialog`），提供「在线历史」和「本地已下载」两个视图
+- 打开时沿用主窗口当前选择的分辨率与地区
+- 在线历史通过 `BingApiService.FetchWallpapersAsync(locale, n: 8)` 获取 Bing 最近 8 天数据，以双列卡片展示远程缩略图、标题、版权和日期
+- 在线视图支持地区、下载分辨率、刷新、单张下载和批量下载；项目状态由 `OnlineWallpaperItem` 管理
+- 下载统一调用 `WallpaperDownloadService`，复用已有文件并保存元数据；完成后可直接设为壁纸或打开文件
+- 下载与已下载状态计算使用「加载在线列表时的地区」（`_onlineLocale`），分辨率在操作开始时确定，避免批量下载中途设置变化导致文件命名错误
+- 切换地区会重新获取在线数据，切换分辨率会重新计算各项目的已下载状态；网络任务由 `CancellationTokenSource` 管理，关闭窗口时取消
+- 本地视图使用 `ListBox` + `DataTemplate` 绑定到 `HistoryViewModel.Wallpapers`，每页显示 10 条，支持上一页、下一页和页码导航
+- 本地记录展示缩略图、标题、版权、日期，并解析文件名显示 **分辨率** 与 **地区**
 - 支持「设为壁纸」「打开文件」和「删除」，命令参数为当前 `LocalWallpaper` 项
-- 删除时通过 `IDialogService.ShowQuestion` 确认，同时删除图片文件及 `.metadata/` 下 JSON；删除后保持当前页，最后一页为空时自动回退
-- 缩略图通过 `FilePathToThumbnailConverter` 加载，并限制 `DecodePixelWidth = 360`
-- `ListBox` 启用 `VirtualizingStackPanel` 和容器回收，仅创建可见区域的列表项，降低内存占用
+- 删除时通过 `IDialogService.ShowQuestion` 确认，同时删除图片文件及 `.metadata/` 下 JSON；删除后保持当前页，最后一页为空时自动回退，并同步在线项目的下载状态
+- 本地缩略图通过 `FilePathToThumbnailConverter` 加载，并限制 `DecodePixelWidth = 360`
+- 本地 `ListBox` 启用 `VirtualizingStackPanel` 和容器回收，仅创建可见区域的列表项，降低内存占用
 
 ### 4.6 自动启动模式
 
@@ -138,6 +158,7 @@ dotnet --list-sdks
 
 - 检测到该参数时，不创建 `MainWindow`，直接实例化 `MainViewModel` 并调用 `RunAutoStartAsync()`
 - `RunAutoStartAsync()` 使用 `MainViewModel.SelectedResolution`（即 `BingApiService.GetDefaultResolution()` 获取的显示器匹配分辨率）下载并设置壁纸
+- 开机时网络可能尚未就绪，自动模式使用 10 次重试（约 70 秒）并设置 3 分钟总超时
 - 自动下载并设置壁纸，完成后触发 `RequestClose` 事件，关闭程序
 - 通过注册表 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` 实现
 
@@ -151,7 +172,17 @@ dotnet build
 dotnet run
 ```
 
-### 5.2 发布为可执行文件
+### 5.2 运行单元测试
+
+```bash
+dotnet test tests\BingWallpaperWPF.Tests
+```
+
+- 测试项目位于 `tests/`，主项目 `csproj` 已通过 `<Compile Remove="tests\**" />` 排除该目录
+- 根目录不要添加 `.sln` / `.slnx`，否则在根目录直接执行 `dotnet build` / `dotnet run` 会因存在多个项目文件而报错
+- 测试使用临时目录与 `HKCU\Software\BingWallpaperGUI.Tests` 临时注册表键，结束后自动清理
+
+### 5.3 发布为可执行文件
 
 ```bash
 # 框架依赖发布（体积小，需目标机器安装 .NET 10 Windows Desktop Runtime）
@@ -194,33 +225,32 @@ publish\
 
 ### 7.1 数据目录定位
 
+`DataService.DefaultDataDirectory` 通过 `Lazy<string>` 只计算一次，`new DataService()` 默认使用它；测试可通过 `new DataService(path)` 指定临时目录。
+
 ```csharp
-public static string DataDirectory
+private static string ResolveDefaultDataDirectory()
 {
-    get
+    string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+    var dir = new DirectoryInfo(baseDir);
+
+    // 开发模式：如果 exe/dll 位于 bin/Debug|Release/... 下，且上级目录包含 .csproj，
+    // 则将壁纸保存到项目根目录，与 Python 原版的开发模式行为保持一致。
+    while (dir != null)
     {
-        string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-        var dir = new DirectoryInfo(baseDir);
-
-        // 开发模式：如果 exe/dll 位于 bin/Debug|Release/... 下，且上级目录包含 .csproj，
-        // 则将壁纸保存到项目根目录，与 Python 原版的开发模式行为保持一致。
-        while (dir != null)
+        if (dir.Name.Equals("bin", StringComparison.OrdinalIgnoreCase))
         {
-            if (dir.Name.Equals("bin", StringComparison.OrdinalIgnoreCase))
+            var projectDir = dir.Parent;
+            if (projectDir != null &&
+                Directory.EnumerateFiles(projectDir.FullName, "*.csproj").Any())
             {
-                var projectDir = dir.Parent;
-                if (projectDir != null &&
-                    Directory.EnumerateFiles(projectDir.FullName, "*.csproj").Any())
-                {
-                    return Path.Combine(projectDir.FullName, "wallpapers");
-                }
+                return Path.Combine(projectDir.FullName, "wallpapers");
             }
-            dir = dir.Parent;
         }
-
-        // 发布模式：使用 exe 所在目录
-        return Path.Combine(baseDir, "wallpapers");
+        dir = dir.Parent;
     }
+
+    // 发布模式：使用 exe 所在目录
+    return Path.Combine(baseDir, "wallpapers");
 }
 ```
 
@@ -258,7 +288,7 @@ public static string DataDirectory
 
 ### 7.4 DPI 感知
 
-项目通过 `app.manifest` 声明 `PerMonitorV2` 与 `system` DPI 感知，并在 `App.xaml.cs` 中保留 `SetProcessDpiAwareness` / `SetProcessDPIAware` 作为旧系统 fallback：
+项目仅通过 `app.manifest` 声明 `PerMonitorV2` 与 `system` DPI 感知。WPF 在 `Application_Startup` 之前就已确定 DPI 模式，运行时再调用 `SetProcessDpiAwareness` 不会生效，因此不要在代码中添加此类调用：
 
 ```xml
 <!-- app.manifest -->
@@ -277,15 +307,16 @@ public static string DataDirectory
 5. **单实例约束**：已通过 `Mutex("BingWallpaperGUI_SingleInstance")` 在 `App.xaml.cs` 中实现。检测到已有实例时直接 `Shutdown()`
 6. **WPF 线程**：所有 UI 更新必须在 UI 线程执行；后台服务类本身不持有 `Dispatcher`，由 ViewModel 在必要时通过 `Dispatcher` 调度
 7. **MVVM 修改**：新增 UI 交互时，优先在 ViewModel 中写 `RelayCommand`，避免在 code-behind 中添加新的事件处理方法
+8. **新增服务**：先定义接口，在 `AppServices` 中添加属性并在 `CreateDefault()` 中组装；在 `tests/.../TestDoubles.cs` 中补充假实现，并为新逻辑补充单元测试
 
 ## 9. 常见问题排查
 
 | 问题 | 可能原因 | 解决方向 |
 |------|---------|---------|
 | 图片无法显示 | 文件路径错误或图片损坏 | 检查 `DataService.DataDirectory` 与文件是否存在 |
-| 开机启动不生效 | 路径含中文或空格未加引号 | 检查注册表值是否带 `""` 包裹 |
-| 自动模式窗口闪退 | 网络异常未捕获 | 检查 `MainViewModel.RunAutoStartAsync` 的异常处理逻辑；查看 `%LOCALAPPDATA%\BingWallpaperGUI\logs` 日志 |
-| 高分辨率屏幕 UI 模糊 | DPI 感知设置失败 | 检查 `app.manifest` 与 `SetProcessDpiAwareness` 调用 |
+| 开机启动不生效 | 路径含中文或空格未加引号；程序被移动后尚未打开过主窗口 | 检查注册表值是否带 `""` 包裹；打开一次主窗口会触发 `RepairAutoStartPath()` |
+| 自动模式未更新壁纸 | 开机网络长时间不可用或异常未捕获 | 检查 `MainViewModel.RunAutoStartAsync` 的重试与异常处理逻辑；查看 `%LOCALAPPDATA%\BingWallpaperGUI\logs` 日志 |
+| 高分辨率屏幕 UI 模糊 | DPI 感知设置失败 | 检查 `app.manifest` 的 `dpiAwareness` 声明 |
 | 构建失败 `Application` 不明确 | 同时引用了 WinForms | 检查 `csproj` 是否包含 `<UseWindowsForms>true</UseWindowsForms>` |
 | 按钮命令不触发或 CanExecute 不更新 | `[NotifyCanExecuteChangedFor]` 缺失或命令参数类型不匹配 | 检查依赖属性的通知声明与 XAML 中的 `CommandParameter` |
 | ViewModel 中无法使用 `MessageBox` | MVVM 要求 ViewModel 不依赖视图 | 通过 `IDialogService` 抽象，或在 code-behind 中响应 ViewModel 事件 |

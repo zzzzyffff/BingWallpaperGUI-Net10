@@ -16,7 +16,9 @@
 - 获取 Bing 每日壁纸
 - 预览并一键设为桌面背景
 - 保存到本地
-- 查看历史壁纸（缩略图、标题、版权、日期、分辨率、地区），每页 10 张并支持按需加载
+- 在线浏览 Bing 最近 8 天历史壁纸，展示远程缩略图、标题、版权和日期
+- 支持单张下载与批量下载，下载后可直接打开文件或设为桌面壁纸
+- 查看本地已下载壁纸（缩略图、标题、版权、日期、分辨率、地区），每页 10 张并支持按需加载
 - 相同日期、分辨率和地区的壁纸自动复用，避免重复下载
 - 开机自动更换壁纸（通过注册表 `HKEY_CURRENT_USER\...\Run`）
 - 支持多地区、多分辨率选择
@@ -39,15 +41,17 @@ BingWallpaperGUI-Net10/
 │   └── BingApiResponse.cs
 ├── ViewModels/
 │   ├── MainViewModel.cs
-│   └── HistoryViewModel.cs
-├── Services/
-│   ├── BingApiService.cs
-│   ├── WallpaperService.cs
-│   ├── AutoStartService.cs
-│   ├── DataService.cs
-│   ├── Logger.cs
-│   ├── IDialogService.cs
-│   └── DialogService.cs
+│   ├── HistoryViewModel.cs
+│   └── OnlineWallpaperItem.cs
+├── Services/                  # 接口 I*.cs + 实现
+│   ├── AppServices.cs
+│   ├── IBingApiService.cs / BingApiService.cs
+│   ├── IWallpaperDownloadService.cs / WallpaperDownloadService.cs
+│   ├── IWallpaperService.cs / WallpaperService.cs
+│   ├── IAutoStartService.cs / AutoStartService.cs
+│   ├── IDataService.cs / DataService.cs
+│   ├── IDialogService.cs / DialogService.cs
+│   └── Logger.cs
 ├── Views/
 │   └── HistoryWindow.xaml / HistoryWindow.xaml.cs
 ├── Converters/
@@ -59,7 +63,8 @@ BingWallpaperGUI-Net10/
 ├── icon.ico
 ├── README.md
 ├── LICENSE
-└── .gitignore
+├── .gitignore
+└── tests/BingWallpaperWPF.Tests/   # xUnit 单元测试
 ```
 
 ## 开发环境
@@ -81,6 +86,21 @@ cd E:\MyPrograms\BingWallpaperGUI-Net10
 dotnet build
 dotnet run
 ```
+
+运行单元测试：
+
+```bash
+dotnet test tests\BingWallpaperWPF.Tests
+```
+
+## 下载历史壁纸
+
+1. 在主窗口点击「在线历史 / 已下载」。
+2. 在「在线历史」中选择地区和下载分辨率。
+3. 点击单张壁纸的「下载」，或使用「下载全部未下载」批量保存。
+4. 下载后可切换「设为壁纸」「打开文件」，也可在「本地已下载」中统一管理。
+
+在线数据来自 Bing 官方 `HPImageArchive` 接口，范围为最近 8 天（含当天，具体日期以接口返回为准）。更换地区会重新加载对应地区的标题和壁纸；更换分辨率会重新检查该规格是否已下载。
 
 ## 发布
 
